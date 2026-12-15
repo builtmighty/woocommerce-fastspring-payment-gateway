@@ -78,6 +78,7 @@ class WC_Gateway_FastSpring_Handler
      *     @type string $reason      Why the payment wasn't confirmed
      *     @type string $fs_order_id FastSpring order ID that was checked
      *     @type string $reference   FastSpring order reference, used as the transaction ID
+     *     @type int    $http_code   HTTP status of FastSpring's last API response, or 0 if there was none
      * }
      */
     public function confirm_fastspring_payment($fs_order_id, $order)
@@ -90,6 +91,7 @@ class WC_Gateway_FastSpring_Handler
             'reason'      => '',
             'fs_order_id' => $fs_order_id,
             'reference'   => '',
+            'http_code'   => 0,
         );
 
         // The ID is concatenated into the API URL, and on the browser path it comes from the client.
@@ -131,6 +133,8 @@ class WC_Gateway_FastSpring_Handler
             $code = (int) wp_remote_retrieve_response_code($response);
             $data = json_decode(wp_remote_retrieve_body($response));
 
+            $result['http_code'] = $code;
+
             // A known ID returns the order itself. An unknown one returns HTTP 400 with an "orders" error list.
             if (is_object($data) && isset($data->orders) && is_array($data->orders)) {
                 $data = reset($data->orders);
@@ -154,11 +158,16 @@ class WC_Gateway_FastSpring_Handler
                 continue;
             }
 
-            // 401/403 means the API credentials need fixing, after which a retry will work
+            // 401 means the API credentials need fixing. 403 means FastSpring refused this server, usually
+            // because its IP address isn't on FastSpring's API allowlist. A retry works once either is fixed.
             $result['transient'] = in_array($code, array(401, 403), true);
-            $result['reason']    = in_array($code, array(401, 403), true) ?
-                sprintf('FastSpring API rejected the gateway\'s API credentials (HTTP %d)', $code) :
-                sprintf('FastSpring order not found (HTTP %d)', $code);
+            if (401 === $code) {
+                $result['reason'] = 'FastSpring API rejected the gateway\'s API credentials (HTTP 401)';
+            } elseif (403 === $code) {
+                $result['reason'] = 'FastSpring API refused this server (HTTP 403): check that its IP address is on FastSpring\'s API allowlist';
+            } else {
+                $result['reason'] = sprintf('FastSpring order not found (HTTP %d)', $code);
+            }
             return $result;
         }
 
@@ -242,11 +251,17 @@ class WC_Gateway_FastSpring_Handler
             if ($confirmation['pending']) {
                 return;
             }
+            // HTTP 403 gets its own alert, so an earlier "checks are failing" alert can't hide it
+            $blocked = isset($confirmation['http_code']) && 403 === $confirmation['http_code'];
             $this->send_admin_alert(
-                'confirm_transient',
+                $blocked ? 'confirm_blocked' : 'confirm_transient',
                 6 * HOUR_IN_SECONDS,
-                'FastSpring payment checks are failing',
-                $message . "\n\nThe order stays unpaid until FastSpring confirms the payment. FastSpring retries webhooks for up to 7 days.\nRepeated failures usually mean the FastSpring API is down or the API credentials in the gateway settings no longer work.\nFurther alerts like this are suppressed for 6 hours."
+                $blocked ? 'FastSpring is refusing this server\'s payment checks (HTTP 403)' : 'FastSpring payment checks are failing',
+                $message . "\n\nThe order stays unpaid until FastSpring confirms the payment. FastSpring retries webhooks for up to 7 days.\n" .
+                ($blocked ?
+                    "HTTP 403 means FastSpring refused this server, usually because the server's outbound IP address isn't on FastSpring's API allowlist, for example after the host changed it. Find the server's current outbound IP address and have FastSpring add it to the allowlist. The waiting orders complete on FastSpring's next retry.\n" :
+                    "Repeated failures usually mean the FastSpring API is down or the API credentials in the gateway settings no longer work.\n") .
+                "Further alerts like this are suppressed for 6 hours."
             );
             return;
         }
