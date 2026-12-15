@@ -1,7 +1,7 @@
 ﻿=== FastSpring for WooCommerce ===
 Contributors: Enradia, Built Mighty
 Tags: WooCommerce, Payment Gateway
-Version: 2.7.0
+Version: 2.7.2
 Requires PHP: 7.4
 Requires at least: 4.4
 Tested up to: 6.8.1
@@ -167,3 +167,7 @@ N/A
 * Report a FastSpring API refusal (HTTP 403) as a refused server rather than rejected credentials. The log reason and the admin alert now say to check that the server's IP address is on FastSpring's API allowlist, and the waiting orders complete on FastSpring's next retry (VAL-951).
 * Give HTTP 403 its own alert subject, "FastSpring is refusing this server's payment checks (HTTP 403)", with its own 6-hour throttle, so an earlier "payment checks are failing" alert can't hide it. HTTP 401 keeps its credentials wording (VAL-951).
 * Include the HTTP status of FastSpring's last API response (`http_code`) in the payment check result (VAL-951).
+
+= 2.7.2 =
+* Set the order's billing city, state, postcode and country from the FastSpring order that confirmed the payment, on both the webhook and the popup-close path, before the order completes. A part FastSpring doesn't have keeps the order's own value (VAL-952).
+* Remove `add_address_to_order()`, which looked for a webhook field FastSpring doesn't send (VAL-952).
