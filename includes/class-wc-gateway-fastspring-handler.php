@@ -79,6 +79,7 @@ class WC_Gateway_FastSpring_Handler
      *     @type string $fs_order_id FastSpring order ID that was checked
      *     @type string $reference   FastSpring order reference, used as the transaction ID
      *     @type int    $http_code   HTTP status of FastSpring's last API response, or 0 if there was none
+     *     @type array  $address     Billing address on the FastSpring order, set once the payment is confirmed
      * }
      */
     public function confirm_fastspring_payment($fs_order_id, $order)
@@ -92,6 +93,7 @@ class WC_Gateway_FastSpring_Handler
             'fs_order_id' => $fs_order_id,
             'reference'   => '',
             'http_code'   => 0,
+            'address'     => array(),
         );
 
         // The ID is concatenated into the API URL, and on the browser path it comes from the client.
@@ -221,6 +223,7 @@ class WC_Gateway_FastSpring_Handler
 
         $result['ok']        = true;
         $result['reference'] = isset($fs_order->reference) ? (string) $fs_order->reference : '';
+        $result['address']   = isset($fs_order->address) && is_object($fs_order->address) ? (array) $fs_order->address : array();
         $this->log(sprintf('FastSpring payment %s (%s) confirmed for order %s', $fs_order_id, $result['reference'], $order->get_id()));
 
         return $result;
@@ -352,6 +355,7 @@ class WC_Gateway_FastSpring_Handler
 
         if ($confirmation['ok']) {
             $order->update_meta_data('fs_order_id', $confirmation['fs_order_id']);
+            $this->set_billing_address($order, $confirmation['address']);
         } elseif ($order_status != 'completed') {
             $this->handle_unconfirmed_payment($order, $confirmation, 'browser return');
         }
@@ -717,32 +721,32 @@ class WC_Gateway_FastSpring_Handler
     }
 
     /**
-     * Add address to order
+     * Set the billing address from the FastSpring order that confirmed the payment (VAL-952)
      *
-     * @param WC_Order $order - WooCommerce order
-     * @param object $payload - Webhook data
-     * 
+     * Like the payment, the address comes from FastSpring's API and not from the webhook body.
+     * FastSpring always has the country but often not the rest, and a part it doesn't have keeps
+     * the order's own value. The caller saves the order.
+     *
+     * @param WC_Order $order   Woo order
+     * @param array    $address Address from confirm_fastspring_payment()
      * @return void
      */
-    private function add_address_to_order( $order, $payload ) {
-        if ( !isset( $payload->data->customer->address ) )
-            return;
+    private function set_billing_address($order, array $address)
+    {
+        $fields = array(
+            'city'       => 'city',
+            'regionCode' => 'state',
+            'postalCode' => 'postcode',
+            'country'    => 'country',
+        );
 
-        $address = $payload->data->customer->address;
+        foreach ($fields as $fs_field => $woo_field) {
+            $value = isset($address[$fs_field]) && is_scalar($address[$fs_field]) ? wc_clean((string) $address[$fs_field]) : '';
 
-        // Validate and set address properties
-        $address_city        = isset( $address->city ) ?$address->city : null;
-        $address_region      = isset( $address->region ) ? $address->region : null;
-        $address_postal_code = isset( $address->postalCode ) ? $address->postalCode : null;
-        $address_country     = isset( $address->country ) ? $address->country : null;
-
-        // Update order address
-        $order->set_address( array(
-            'city'     => $address_city,
-            'state'    => $address_region,
-            'postcode' => $address_postal_code,
-            'country'  => $address_country,
-        ), 'billing');
+            if ('' !== $value) {
+                $order->{"set_billing_{$woo_field}"}($value);
+            }
+        }
     }
 
     /**
@@ -754,9 +758,6 @@ class WC_Gateway_FastSpring_Handler
     {
         $order    = $this->find_order_by_fastspring_tag($payload);
         $order_id = $order->get_id();
-
-        // Add address to order
-        $this->add_address_to_order( $order, $payload );
 
         // Only mark complete if not already - webhook can hit multiple times
         if ($order->get_status() === 'completed') {
@@ -777,6 +778,7 @@ class WC_Gateway_FastSpring_Handler
         }
 
         $order->update_meta_data('fs_order_id', $confirmation['fs_order_id']);
+        $this->set_billing_address($order, $confirmation['address']);
 
         if ($order->payment_complete($confirmation['reference'])) {
             $this->log(sprintf('Marking order ID %s as complete', $order_id));
