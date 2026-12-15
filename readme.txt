@@ -162,3 +162,8 @@ N/A
 * Verify the `X-FS-Signature` HMAC on every webhook with `hash_equals()`, and add a Webhook Signature Check setting. Report only (the default) logs unsigned or invalid webhooks and still processes them; Enforce rejects them with HTTP 401 so FastSpring retries. Results are counted under the setting (VAL-924).
 * Ignore webhook events from the other mode (test events on a live site, live events on a test-mode site) before any handler runs (VAL-924).
 * Honor the Logging setting, which was never read, and always log warnings and errors (VAL-924).
+
+= 2.7.1 =
+* Report a FastSpring API refusal (HTTP 403) as a refused server rather than rejected credentials. The log reason and the admin alert now say to check that the server's IP address is on FastSpring's API allowlist, and the waiting orders complete on FastSpring's next retry (VAL-951).
+* Give HTTP 403 its own alert subject, "FastSpring is refusing this server's payment checks (HTTP 403)", with its own 6-hour throttle, so an earlier "payment checks are failing" alert can't hide it. HTTP 401 keeps its credentials wording (VAL-951).
+* Include the HTTP status of FastSpring's last API response (`http_code`) in the payment check result (VAL-951).
