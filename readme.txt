@@ -171,3 +171,10 @@ N/A
 = 2.7.2 =
 * Set the order's billing city, state, postcode and country from the FastSpring order that confirmed the payment, on both the webhook and the popup-close path, before the order completes. A part FastSpring doesn't have keeps the order's own value (VAL-952).
 * Remove `add_address_to_order()`, which looked for a webhook field FastSpring doesn't send (VAL-952).
+
+= 2.7.3 =
+* Delete old temporary orders in batches. The cleanup queries only unpaid temporary orders (pending, failed or cancelled) that are past both the deletion time and the in-flight window, as IDs, 50 at a time and oldest first. A run stops after 1,000 deletions, 60 seconds, or at 75% of PHP's memory limit, and the next run carries on, so a large backlog no longer exhausts memory. The limits are filterable via `wc_fs_temp_order_cleanup_batch_size`, `wc_fs_temp_order_cleanup_max_per_run` and `wc_fs_temp_order_cleanup_time_limit` (VAL-957).
+* Log and skip an order whose deletion fails instead of stopping the run, and log a one-line summary of each run that deletes something, fails or stops early (VAL-957).
+* Never delete a processing order, or any order with a paid date, a transaction ID or a FastSpring order ID. `delete_temp_order()` now returns whether it deleted the order (VAL-957).
+* Schedule the cleanup once instead of on every request. The `cron` option is left alone unless the event is missing, duplicated or on the wrong interval, and then every copy is replaced by one event in a single write (VAL-957).
+* Reschedule the cleanup when a settings save moves the Temp Order Deletion Time across one hour. The check compared the schedule with an interval name that was never registered, and read the settings from before the save (VAL-957).
