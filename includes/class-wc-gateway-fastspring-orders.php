@@ -31,6 +31,16 @@ class WC_Gateway_FastSpring_Orders
     private $checkout;
 
     /**
+     * @var string The WP-Cron hook of the temporary order cleanup
+     */
+    const CLEANUP_HOOK = 'wc_fs_delete_old_temp_orders';
+
+    /**
+     * @var string The WP-Cron schedule used when the deletion time is under an hour
+     */
+    const CLEANUP_INTERVAL = 'wc_fs_temp_order_interval';
+
+    /**
      * Returns the *Singleton* instance of this class.
      *
      * @return Singleton The *Singleton* instance.
@@ -52,11 +62,14 @@ class WC_Gateway_FastSpring_Orders
         // Initialize the FastSpring Checkout object
         $this->checkout = new WC_Gateway_FastSpring_Checkout();
 
+        // Register the cleanup's custom interval on every request, so WP-Cron always recognizes it
+        add_filter( 'cron_schedules', array( $this, 'add_cleanup_interval' ) );
+
         // Schedule events on init
         add_action( 'init', array( $this, 'schedule_events' ) );
 
         // Hook into the scheduled event
-        add_action( 'wc_fs_delete_old_temp_orders', array( $this, 'delete_old_temp_orders' ) );
+        add_action( self::CLEANUP_HOOK, array( $this, 'delete_old_temp_orders' ) );
 
         // Hook into WooCommerce login and registration actions
         add_action('woocommerce_login', array($this, 'transfer_order_session'), 10, 2);
@@ -102,55 +115,94 @@ class WC_Gateway_FastSpring_Orders
     }
 
     /**
+     * Get Cleanup Interval
+     *
+     * @return string - The WP-Cron schedule of the cleanup: hourly, or the custom
+     *                  interval when the deletion time is under an hour
+     */
+    public static function get_cleanup_interval() {
+        return ( WC_Gateway_FastSpring::get_temp_order_timeout() < HOUR_IN_SECONDS ) ?
+            self::CLEANUP_INTERVAL :
+            'hourly';
+    }
+
+    /**
+     * Add Cleanup Interval
+     *
+     * Registers the custom interval when the deletion time is under an hour.
+     *
+     * @param array $schedules - The WP-Cron schedules
+     *
+     * @return array - The WP-Cron schedules
+     *
+     * @hook filter cron_schedules
+     */
+    public function add_cleanup_interval( $schedules ) {
+        $deletion_time = WC_Gateway_FastSpring::get_temp_order_timeout();
+
+        if ( $deletion_time < HOUR_IN_SECONDS ) :
+            $schedules[ self::CLEANUP_INTERVAL ] = array(
+                'interval' => $deletion_time,
+                'display'  => sprintf(
+                    __( 'Every %d seconds', 'woocommerce-gateway-fastspring' ),
+                    $deletion_time
+                ),
+            );
+        endif;
+
+        return $schedules;
+    }
+
+    /**
      * Schedule Delete Old Temporary Orders
-     * 
+     *
+     * Replaces every scheduled copy of the cleanup with a single event on the
+     * current interval. wp_unschedule_hook() removes all copies in one write.
+     *
      * @return void
      */
     public function schedule_delete_old_temp_orders() {
+        if ( function_exists( 'wp_unschedule_hook' ) ) :
+            wp_unschedule_hook( self::CLEANUP_HOOK );
+        else :
+            wp_clear_scheduled_hook( self::CLEANUP_HOOK );
+        endif;
 
-        // Get the temp order deletion time in seconds
-        $deletion_time = WC_Gateway_FastSpring::get_temp_order_timeout();
-
-        // Determine the schedule interval
-        $interval = ( $deletion_time < HOUR_IN_SECONDS ) ?
-            'wc_fs_temp_order_interval' :
-            'hourly';
-
-        // Register a custom interval if needed
-        if ( $deletion_time < HOUR_IN_SECONDS ) :
-            add_filter( 'cron_schedules', function ( $schedules ) use ( $deletion_time ) {
-                $schedules['wc_fs_temp_order_interval'] = array(
-                    'interval' => $deletion_time,
-                    'display'  => sprintf(
-                        __( 'Every %d seconds', 'woocommerce-gateway-fastspring' ),
-                        $deletion_time
-                    ),
-                );
-
-                // Add the custom interval to the schedules
-                return $schedules;
-            });
-        endif; // endif ( $deletion_time < HOUR_IN_SECONDS ) :
-
-        // Check if the current schedule matches the desired interval
-        $next_scheduled = wp_next_scheduled('wc_fs_delete_old_temp_orders');
-
-        if ( $next_scheduled )
-            // Clear the existing schedule
-            wp_unschedule_event( $next_scheduled, 'wc_fs_delete_old_temp_orders' );
-
-        // Schedule the event with the new interval
-        wp_schedule_event( time(), $interval, 'wc_fs_delete_old_temp_orders' );
+        wp_schedule_event( time(), self::get_cleanup_interval(), self::CLEANUP_HOOK );
     }
 
     /**
      * Schedule Events
-     * 
+     *
+     * Leaves the cron option alone unless the cleanup is missing, scheduled
+     * more than once, or on the wrong interval. Rescheduling on every request
+     * rewrote the cron option twice per request and left duplicate copies,
+     * each of which ran the cleanup.
+     *
      * @return void
-     * 
+     *
      * @hook init
      */
     public function schedule_events() {
+        $interval = self::get_cleanup_interval();
+        $copies   = 0;
+        $mismatch = false;
+
+        foreach ( (array) _get_cron_array() as $hooks ) :
+            if ( ! is_array( $hooks ) || empty( $hooks[ self::CLEANUP_HOOK ] ) )
+                continue;
+
+            foreach ( (array) $hooks[ self::CLEANUP_HOOK ] as $event ) :
+                $copies++;
+
+                if ( ! isset( $event['schedule'] ) || $event['schedule'] !== $interval )
+                    $mismatch = true;
+            endforeach;
+        endforeach;
+
+        if ( 1 === $copies && ! $mismatch )
+            return;
+
         $this->schedule_delete_old_temp_orders();
     }
 
@@ -610,31 +662,53 @@ class WC_Gateway_FastSpring_Orders
     }
 
     /**
+     * Has Payment Record
+     *
+     * Whether an order shows any sign of a payment: a paid date, a transaction
+     * ID or a FastSpring order ID. Such an order is never deleted, whatever its
+     * status.
+     *
+     * @param WC_Order $order - The Order Object
+     *
+     * @return bool - True if the order has a payment record, false otherwise
+     */
+    public static function has_payment_record( $order ) {
+        return null !== $order->get_date_paid() ||
+            '' !== (string) $order->get_transaction_id() ||
+            '' !== (string) $order->get_meta( '_fastspring_order_id' );
+    }
+
+    /**
      * Delete Temporary Order
-     * 
+     *
+     * Deletes the order only if it is an unpaid temporary order: never one that
+     * is completed, processing, on-hold or refunded, or has a payment record.
+     *
      * @param int $order_id - The Order ID
-     * 
-     * @return void
+     *
+     * @return bool - True if the order was deleted, false otherwise
      */
     public function delete_temp_order( $order_id ) {
         $order = wc_get_order( $order_id );
+
         if (
-            $order &&
-            ! in_array( $order->get_status(), array( 'completed', 'on-hold', 'refunded' ), true ) &&
-            self::is_temp_order( $order_id )
+            ! $order ||
+            in_array( $order->get_status(), array( 'completed', 'processing', 'on-hold', 'refunded' ), true ) ||
+            ! self::is_temp_order( $order ) ||
+            self::has_payment_record( $order )
+        )
+            return false;
+
+        // Clear the order from the session
+        if (
+            isset( WC()->session ) &&
+            method_exists( WC()->session, 'set' )
         ) :
-            // Clear the order from the session
-            if (
-                isset( WC()->session ) &&
-                method_exists( WC()->session, 'set' )
-            ) :
-                WC()->session->set( 'order_awaiting_payment', null );
-            endif;
-
-            // Delete the order
-            $order->delete( true );
-
+            WC()->session->set( 'order_awaiting_payment', null );
         endif;
+
+        // Delete the order. WC_Data::delete() returns true on success, or whatever a pre-delete filter returns.
+        return true === $order->delete( true );
     }
 
     /**
@@ -707,40 +781,163 @@ class WC_Gateway_FastSpring_Orders
     /**
      * Delete Old Temporary Orders
      *
+     * Deletes unpaid temporary orders (pending, failed or cancelled) once they
+     * are past both the deletion time and the in-flight window, oldest first.
+     * It reads order IDs a batch at a time and stops after a time limit or a
+     * number of deletions, so memory stays flat and a backlog is cleared over
+     * several runs.
+     *
      * @return void
      *
      * @hook wc_fs_delete_old_temp_orders
      */
     public function delete_old_temp_orders() {
-        // Delete orders older than the configured timeout (default 24h)
-        $time_out = WC_Gateway_FastSpring::get_temp_order_timeout();
+        // Duplicate copies due in the same cron request run once.
+        static $has_run = false;
 
-        $time     = ( time() - $time_out );
+        if ( $has_run )
+            return;
+
+        $has_run = true;
+        $started = microtime( true );
 
         // VAL-879: orders whose FS checkout started within the exemption window
         // are still considered potentially in-flight and must not be deleted.
         $exemption_window    = self::get_fs_session_exemption_window();
         $exemption_threshold = time() - $exemption_window;
 
-        // Query for pending temporary orders
+        // An order is old enough once it is past both the deletion time (default 24h) and the exemption window.
+        $cutoff = time() - max( WC_Gateway_FastSpring::get_temp_order_timeout(), $exemption_window );
+
+        /**
+         * Temporary Order Cleanup Limit Filters
+         *
+         * @param int $value - Order IDs read per query (50), deletions per run (1000), seconds per run (60)
+         *
+         * @hook filter wc_fs_temp_order_cleanup_batch_size
+         * @hook filter wc_fs_temp_order_cleanup_max_per_run
+         * @hook filter wc_fs_temp_order_cleanup_time_limit
+         */
+        $batch_size  = max( 1, (int) apply_filters( 'wc_fs_temp_order_cleanup_batch_size', 50 ) );
+        $max_per_run = max( 1, (int) apply_filters( 'wc_fs_temp_order_cleanup_max_per_run', 1000 ) );
+        $time_limit  = max( 1, (int) apply_filters( 'wc_fs_temp_order_cleanup_time_limit', 60 ) );
+
+        // Stop well before PHP's memory limit, as a safety valve.
+        $memory_limit = wp_convert_hr_to_bytes( ini_get( 'memory_limit' ) );
+        $memory_stop  = ( $memory_limit > 0 ) ? (int) ( $memory_limit * 0.75 ) : 0;
+
+        // Query only the unpaid temporary orders the cleanup may delete, as IDs, oldest first.
         $args = array(
-            'limit'        => -1,
+            'type'         => 'shop_order',
+            'status'       => array( 'wc-pending', 'wc-failed', 'wc-cancelled' ),
             'meta_key'     => '_is_temp_order',
             'meta_value'   => 'yes',
-            'date_created' => "<$time",
+            'date_created' => '<' . $cutoff,
+            'orderby'      => 'ID',
+            'order'        => 'ASC',
+            'limit'        => $batch_size,
+            'return'       => 'ids',
         );
 
-        $orders = wc_get_orders( $args );
+        $deleted   = 0;
+        $in_flight = 0;
+        $paid      = 0;
+        $failed    = 0;
+        $offset    = 0; // Orders kept so far. Deleted orders drop out of the next query on their own.
+        $stopped   = 'done';
 
-        foreach ( $orders as $order ) :
-            // Skip orders with an FS checkout session inside the exemption window (VAL-879).
-            $fs_started_at = (int) $order->get_meta( '_fs_checkout_started_at' );
-            if ( $fs_started_at > 0 && $fs_started_at > $exemption_threshold ) :
-                continue;
-            endif;
+        do {
+            $order_ids = wc_get_orders( array_merge( $args, array( 'offset' => $offset ) ) );
 
-            $this->delete_temp_order( $order->get_id() );
-        endforeach;
+            foreach ( $order_ids as $order_id ) :
+                if ( $deleted >= $max_per_run ) :
+                    $stopped = 'limit';
+                    break 2;
+                endif;
+
+                if ( microtime( true ) - $started >= $time_limit ) :
+                    $stopped = 'time';
+                    break 2;
+                endif;
+
+                if ( $memory_stop && memory_get_usage( true ) >= $memory_stop ) :
+                    $stopped = 'memory';
+                    break 2;
+                endif;
+
+                try {
+                    $order = wc_get_order( $order_id );
+
+                    if ( ! $order ) :
+                        $offset++;
+                        continue;
+                    endif;
+
+                    // Skip orders with an FS checkout session inside the exemption window (VAL-879).
+                    $fs_started_at = (int) $order->get_meta( '_fs_checkout_started_at' );
+
+                    if ( $fs_started_at > 0 && $fs_started_at > $exemption_threshold ) :
+                        $in_flight++;
+                        $offset++;
+                        continue;
+                    endif;
+
+                    // Never delete an order that shows a payment.
+                    if ( self::has_payment_record( $order ) ) :
+                        $paid++;
+                        $offset++;
+                        continue;
+                    endif;
+
+                    if ( $this->delete_temp_order( $order_id ) ) :
+                        $deleted++;
+                    else :
+                        $offset++;
+                    endif;
+                } catch ( \Throwable $e ) {
+                    // One order that can't be deleted must not hold up the others.
+                    $failed++;
+                    $offset++;
+
+                    WC_FastSpring::log(
+                        sprintf( 'Temporary order cleanup could not delete order %d: %s', $order_id, $e->getMessage() ),
+                        'warning'
+                    );
+                }
+            endforeach;
+        } while ( count( $order_ids ) === $batch_size );
+
+        // Log the runs that deleted something, failed or stopped early.
+        if ( ! $deleted && ! $failed && 'done' === $stopped )
+            return;
+
+        $reasons = array(
+            'done'   => 'nothing left to delete',
+            'limit'  => 'reached the per-run limit',
+            'time'   => 'reached the time limit',
+            'memory' => 'stopped near the memory limit',
+        );
+
+        $summary = $reasons[ $stopped ];
+
+        if ( 'done' !== $stopped ) :
+            $waiting  = wc_get_orders( array_merge( $args, array( 'limit' => 1, 'paginate' => true ) ) );
+            $summary .= sprintf( ', %d still to check', is_object( $waiting ) ? (int) $waiting->total : 0 );
+        endif;
+
+        WC_FastSpring::log(
+            sprintf(
+                'Temporary order cleanup: deleted %1$d in %2$.1f s (peak memory %3$d MB); kept %4$d with a payment record and %5$d in flight; %6$d failed; %7$s.',
+                $deleted,
+                microtime( true ) - $started,
+                (int) round( memory_get_peak_usage( true ) / MB_IN_BYTES ),
+                $paid,
+                $in_flight,
+                $failed,
+                $summary
+            ),
+            ( 'memory' === $stopped || $failed ) ? 'warning' : 'notice'
+        );
     }
 
     /**

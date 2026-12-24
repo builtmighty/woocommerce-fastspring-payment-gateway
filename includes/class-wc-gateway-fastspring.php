@@ -396,21 +396,17 @@ class WC_Gateway_FastSpring extends WC_Payment_Gateway
      * @hook woocommerce_update_options_payment_gateways_fastspring
      */
     public function update_options () {
-        $new_deletion_time = self::get_temp_order_timeout();
+        // Reload the settings: they were read before process_admin_options() saved the new values
+        WC_FastSpring::set_settings();
 
-        // Get the current interval
-        $current_interval  = wp_get_schedule( 'wc_fs_delete_old_temp_orders' );
-
-        // Determine the new interval
-        $new_interval = ( $new_deletion_time < HOUR_IN_SECONDS ) ?
-            'wc_fs_temp_order_interval__' . $new_deletion_time :
-            'hourly';
+        // Get the current and the new interval
+        $current_interval = wp_get_schedule( WC_Gateway_FastSpring_Orders::CLEANUP_HOOK );
+        $new_interval     = WC_Gateway_FastSpring_Orders::get_cleanup_interval();
 
         // Reset the schedule if the interval has changed
         if ( $current_interval !== $new_interval ) :
-            $wc_gateway_fastpring_orders = WC_Gateway_FastSpring_Orders::get_instance();
-            $wc_gateway_fastpring_orders->schedule_delete_old_temp_orders();
-            debug_log( 'Scheduled deletion of old temp orders with interval: ' . $new_interval );
+            WC_Gateway_FastSpring_Orders::get_instance()->schedule_delete_old_temp_orders();
+            self::log( 'Scheduled the temporary order cleanup with interval: ' . $new_interval );
         endif;
     }
 
