@@ -78,6 +78,8 @@ class WC_Gateway_FastSpring_Handler
      *     @type string $reason      Why the payment wasn't confirmed
      *     @type string $fs_order_id FastSpring order ID that was checked
      *     @type string $reference   FastSpring order reference, used as the transaction ID
+     *     @type bool   $for_order   True if FastSpring has a completed payment for this order, even if it doesn't match
+     *     @type string $total       Amount charged, with its currency
      *     @type int    $http_code   HTTP status of FastSpring's last API response, or 0 if there was none
      *     @type array  $address     Billing address on the FastSpring order, set once the payment is confirmed
      * }
@@ -92,6 +94,8 @@ class WC_Gateway_FastSpring_Handler
             'reason'      => '',
             'fs_order_id' => $fs_order_id,
             'reference'   => '',
+            'for_order'   => false,
+            'total'       => '',
             'http_code'   => 0,
             'address'     => array(),
         );
@@ -194,6 +198,11 @@ class WC_Gateway_FastSpring_Handler
         }
 
         $currency = isset($fs_order->currency) ? strtoupper((string) $fs_order->currency) : '';
+
+        $result['for_order'] = true;
+        $result['reference'] = isset($fs_order->reference) ? (string) $fs_order->reference : '';
+        $result['total']     = isset($fs_order->total) ? wc_format_decimal((float) $fs_order->total, 2) . ' ' . $currency : '';
+
         if ($currency !== strtoupper($order->get_currency())) {
             $result['reason'] = sprintf('currency mismatch: FastSpring %s, order %s', $currency, $order->get_currency());
             return $result;
@@ -221,9 +230,8 @@ class WC_Gateway_FastSpring_Handler
             return $result;
         }
 
-        $result['ok']        = true;
-        $result['reference'] = isset($fs_order->reference) ? (string) $fs_order->reference : '';
-        $result['address']   = isset($fs_order->address) && is_object($fs_order->address) ? (array) $fs_order->address : array();
+        $result['ok']      = true;
+        $result['address'] = isset($fs_order->address) && is_object($fs_order->address) ? (array) $fs_order->address : array();
         $this->log(sprintf('FastSpring payment %s (%s) confirmed for order %s', $fs_order_id, $result['reference'], $order->get_id()));
 
         return $result;
@@ -284,6 +292,189 @@ class WC_Gateway_FastSpring_Handler
     }
 
     /**
+     * Wait until no other request is completing this order, and keep others out (VAL-960)
+     *
+     * The webhook and the browser's return often arrive together. Without the lock both see an
+     * unpaid order and both complete it, which can issue two licenses.
+     *
+     * @param int $order_id Woo order ID
+     * @return bool False if the other request still hasn't finished
+     */
+    private function lock_order($order_id)
+    {
+        global $wpdb;
+
+        // '0' means another request still has the lock. A database error gives null, and that must
+        // never keep a paid order from being completed.
+        return '0' !== (string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 15)', $this->get_lock_name($order_id)));
+    }
+
+    /**
+     * Let other requests complete this order again (VAL-960)
+     *
+     * @param int $order_id Woo order ID
+     * @return void
+     */
+    private function unlock_order($order_id)
+    {
+        global $wpdb;
+
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $this->get_lock_name($order_id)));
+    }
+
+    /**
+     * Lock names are shared by every site on the database server, and at most 64 characters long
+     *
+     * @param int $order_id Woo order ID
+     * @return string
+     */
+    private function get_lock_name($order_id)
+    {
+        global $wpdb;
+
+        return 'wc_fs_order_' . substr(md5(DB_NAME . $wpdb->prefix), 0, 12) . '_' . absint($order_id);
+    }
+
+    /**
+     * Load an order as it is now, past any copy cached before the lock was free (VAL-960)
+     *
+     * @param int $order_id Woo order ID
+     * @return WC_Order|false
+     */
+    private function reload_order($order_id)
+    {
+        if (class_exists('\Automattic\WooCommerce\Caches\OrderCache')) {
+            wc_get_container()->get(\Automattic\WooCommerce\Caches\OrderCache::class)->remove((int) $order_id);
+        }
+
+        $data_store = WC_Data_Store::load('order');
+        if ($data_store->has_callable('clear_cached_data')) {
+            $data_store->clear_cached_data(array((int) $order_id));
+        }
+
+        return wc_get_order($order_id);
+    }
+
+    /**
+     * Record and report a second payment for an order that another payment already completed (VAL-960)
+     *
+     * @param WC_Order $order       Woo order, already paid
+     * @param string   $fs_order_id FastSpring order ID of the other payment
+     * @return void
+     * @throws Exception With code 503 if FastSpring couldn't be asked, so it resends the webhook
+     */
+    private function handle_second_payment($order, $fs_order_id)
+    {
+        $order_id = $order->get_id();
+        $recorded = $order->get_meta('_fs_second_payments');
+        $recorded = is_array($recorded) ? $recorded : array();
+
+        if (isset($recorded[$fs_order_id])) {
+            return;
+        }
+
+        // Webhooks can be forged, so only report a payment that FastSpring knows
+        $confirmation = $this->confirm_fastspring_payment($fs_order_id, $order);
+
+        if ($confirmation['transient']) {
+            $this->log(sprintf('VAL-960 possible second payment %s for order %s not checked yet: %s', $fs_order_id, $order_id, $confirmation['reason']), 'warning');
+            throw new Exception(sprintf('Second payment not checked: %s', $confirmation['reason']), 503);
+        }
+
+        if (!$confirmation['for_order']) {
+            $this->log(sprintf('VAL-960 ignored a second payment %s for order %s: %s', $fs_order_id, $order_id, $confirmation['reason']), 'warning');
+            return;
+        }
+
+        // The payment that completed the order, under another ID
+        if ('' !== $confirmation['reference'] && $confirmation['reference'] === $order->get_transaction_id()) {
+            $this->log(sprintf('Order ID %s is already paid by %s', $order_id, $confirmation['reference']));
+            return;
+        }
+
+        $message = sprintf(
+            'FastSpring took a second payment for order #%1$s, which was already paid. Second payment: %2$s (%3$s). First payment: %4$s.',
+            $order_id,
+            $confirmation['reference'],
+            $confirmation['total'],
+            $order->get_transaction_id() ? $order->get_transaction_id() : 'unknown'
+        );
+
+        $this->log('VAL-960 ' . $message, 'error');
+        $order->add_order_note(esc_html($message . ' No license was issued for the second payment. Check whether it needs a refund in FastSpring.'));
+        $this->send_double_charge_alert(
+            'second_payment_' . $fs_order_id,
+            sprintf('Customer charged twice: order #%s', $order_id),
+            $message . "\n\nNo license was issued for the second payment. The customer most likely needs a refund: look up {$confirmation['reference']} in FastSpring.\nOrder: " . $order->get_edit_order_url()
+        );
+
+        // Last, so that it's reported when the webhook is sent again if this request dies halfway
+        $recorded[$fs_order_id] = $confirmation['reference'];
+        $order->update_meta_data('_fs_second_payments', $recorded);
+        $order->save_meta_data();
+    }
+
+    /**
+     * Email the site admin about a possible double charge, once a day at most (VAL-960)
+     *
+     * Nobody is charged in test mode, so the order note is enough there.
+     *
+     * @param string $key     What the alert is about, so that it isn't sent twice
+     * @param string $subject Email subject
+     * @param string $body    Plain-text email body
+     * @return void
+     */
+    private function send_double_charge_alert($key, $subject, $body)
+    {
+        if (!self::get_setting('testmode')) {
+            $this->send_admin_alert($key, DAY_IN_SECONDS, $subject, $body);
+        }
+    }
+
+    /**
+     * Report an order for a product the same customer paid for in the last 24 hours (VAL-960)
+     *
+     * This may be a purchase the customer wanted, so it only asks staff to check. It must never
+     * get in the way of the order that was just completed.
+     *
+     * @param WC_Order $order Woo order that was just paid
+     * @return void
+     */
+    private function report_possible_duplicate($order)
+    {
+        try {
+            $product_ids = WC_Gateway_FastSpring_Orders::get_order_product_ids($order);
+
+            foreach (WC_Gateway_FastSpring_Orders::get_recent_paid_orders($order->get_customer_id(), array('exclude' => array($order->get_id()))) as $earlier) {
+                if (!array_intersect($product_ids, WC_Gateway_FastSpring_Orders::get_order_product_ids($earlier))) {
+                    continue;
+                }
+
+                $message = sprintf(
+                    'The same customer paid for the same product twice within 24 hours: order #%1$s (%2$s) and order #%3$s (%4$s).',
+                    $earlier->get_id(),
+                    $earlier->get_transaction_id(),
+                    $order->get_id(),
+                    $order->get_transaction_id()
+                );
+
+                $this->log('VAL-960 ' . $message, 'warning');
+                $order->add_order_note(esc_html($message . ' Check whether the customer meant to buy it twice.'));
+                $this->send_double_charge_alert(
+                    'possible_duplicate_' . $order->get_id(),
+                    sprintf('Possible double charge: orders #%s and #%s', $earlier->get_id(), $order->get_id()),
+                    $message . "\n\nBoth orders are complete and both have a license. The customer may have wanted two copies. If not, refund one of them in FastSpring.\n" .
+                    ($earlier->get_meta('_fs_receipt_offered') ? "The customer was shown the first order's receipt before paying again.\n" : '') .
+                    "First order: " . $earlier->get_edit_order_url() . "\nSecond order: " . $order->get_edit_order_url()
+                );
+                return;
+            }
+        } catch (\Throwable $e) {
+            $this->log(sprintf('VAL-960 duplicate check failed for order %s: %s', $order->get_id(), $e->getMessage()), 'warning');
+        }
+    }
+
+    /**
      * AjAX call to mark order as complete (but pending payment) and return payment page
      */
     public function ajax_get_receipt()
@@ -323,9 +514,6 @@ class WC_Gateway_FastSpring_Handler
             $data = ['order_id' => 0];
         }
 
-        // Check for double calls, but avoid calling methods on a non-existent order.
-        $order_status = $order ? $order->get_status() : '';
-
         // Popup closed with payment
         // If order or payload reference is missing, bail out early
         if ( !$order ) {
@@ -343,35 +531,62 @@ class WC_Gateway_FastSpring_Handler
             return;
         }
 
-        // VAL-924: the FastSpring order ID comes from the browser, so confirm with FastSpring
-        // that it's a completed payment for this order before marking the order paid. An order
-        // the webhook already completed needs no second check.
-        $confirmation = $order_status != 'completed' ?
-            $this->confirm_fastspring_payment(isset($payload->id) ? $payload->id : '', $order) :
-            array('ok' => false);
-
         // Remove cart
         WC()->cart->empty_cart();
+
+        $locked = $this->lock_order($order_id);
+
+        try {
+            $order = $this->reload_order($order_id) ?: $order;
+
+            // Whatever its status, a paid order only needs its receipt
+            if ($order->has_status('completed') || $order->get_date_paid()) {
+                $this->log(sprintf('Order ID %s is already paid', $order_id));
+            } elseif (!$locked) {
+                // The webhook is still completing the order. Leave it alone and show the receipt.
+                $this->log(sprintf('Order ID %s is being completed by another request', $order_id), 'warning');
+            } else {
+                $this->complete_returned_order($order, isset($payload->id) ? $payload->id : '');
+            }
+        } finally {
+            if ($locked) {
+                $this->unlock_order($order_id);
+            }
+        }
+
+        $data = ["redirect_url" => WC_Gateway_FastSpring_Handler::get_return_url($order), 'order_id' => $order_id];
+
+        wp_send_json($data);
+    }
+
+    /**
+     * Complete an order when the browser returns from FastSpring's popup
+     *
+     * VAL-924: the FastSpring order ID comes from the browser, so confirm with FastSpring that
+     * it's a completed payment for this order before marking the order paid.
+     *
+     * @param WC_Order $order       Woo order that isn't completed
+     * @param string   $fs_order_id FastSpring order ID
+     * @return void
+     */
+    private function complete_returned_order($order, $fs_order_id)
+    {
+        $confirmation = $this->confirm_fastspring_payment($fs_order_id, $order);
 
         if ($confirmation['ok']) {
             $order->update_meta_data('fs_order_id', $confirmation['fs_order_id']);
             $this->set_billing_address($order, $confirmation['address']);
-        } elseif ($order_status != 'completed') {
+        } else {
             $this->handle_unconfirmed_payment($order, $confirmation, 'browser return');
         }
 
         if ($confirmation['ok'] && $order->payment_complete($confirmation['reference'])) {
             $this->log(sprintf('Marking order ID %s as completed', $order->get_id()));
             $order->add_order_note(sprintf(__('<b>FastSpring payment approved.</b><br/> <b>ID:</b> %1$s', 'woocommerce'), $order->get_id()));
-        }
-        // We could have a race condition where FS already called webhook so lets not assume its pending
-        elseif ($order_status != 'completed') {
+            $this->report_possible_duplicate($order);
+        } else {
             $order->update_status('pending', __('Order pending payment approval.', 'woocommerce'));
         }
-
-        $data = ["redirect_url" => WC_Gateway_FastSpring_Handler::get_return_url($order), 'order_id' => $order_id];
-
-        wp_send_json($data);
     }
 
     /**
@@ -756,8 +971,45 @@ class WC_Gateway_FastSpring_Handler
      */
     public function handle_webhook_request_order_completed($payload)
     {
-        $order    = $this->find_order_by_fastspring_tag($payload);
-        $order_id = $order->get_id();
+        $order_id = $this->find_order_by_fastspring_tag($payload)->get_id();
+
+        // The browser's return may be completing the same order right now
+        if (!$this->lock_order($order_id)) {
+            throw new Exception(sprintf('Order ID %s is being completed by another request', $order_id), 503);
+        }
+
+        try {
+            $this->complete_webhook_order($order_id, $payload);
+        } finally {
+            $this->unlock_order($order_id);
+        }
+    }
+
+    /**
+     * Completes the order of an order.completed webhook
+     *
+     * @param int    $order_id Woo order ID, locked by the caller
+     * @param object $payload  Webhook event
+     * @throws Exception If the payment isn't confirmed
+     */
+    private function complete_webhook_order($order_id, $payload)
+    {
+        $order = $this->reload_order($order_id);
+
+        if (!$order) {
+            // Sent again, it's reported as a payment without an order
+            throw new Exception(sprintf('Order ID %s no longer exists', $order_id), 503);
+        }
+
+        $fs_order_id = isset($payload->data->id) ? $payload->data->id : (isset($payload->data->order) ? $payload->data->order : '');
+        $fs_order_id = is_scalar($fs_order_id) ? trim((string) $fs_order_id) : '';
+        $paid_by     = (string) $order->get_meta('fs_order_id');
+
+        // VAL-960: another payment already paid this order, whatever has happened to the order since
+        if ('' !== $paid_by && '' !== $fs_order_id && $paid_by !== $fs_order_id) {
+            $this->handle_second_payment($order, $fs_order_id);
+            return;
+        }
 
         // Only mark complete if not already - webhook can hit multiple times
         if ($order->get_status() === 'completed') {
@@ -766,7 +1018,6 @@ class WC_Gateway_FastSpring_Handler
         }
 
         // VAL-924: never complete an order on the webhook's word; confirm the payment with FastSpring first
-        $fs_order_id  = isset($payload->data->id) ? $payload->data->id : (isset($payload->data->order) ? $payload->data->order : '');
         $confirmation = $this->confirm_fastspring_payment($fs_order_id, $order);
 
         if (!$confirmation['ok']) {
@@ -798,6 +1049,7 @@ class WC_Gateway_FastSpring_Handler
             $order_note = ob_get_clean();
 
             $order->add_order_note($order_note);
+            $this->report_possible_duplicate($order);
         } else {
             $this->log(sprintf('Failed marking order ID %s as complete', $order_id));
         }
