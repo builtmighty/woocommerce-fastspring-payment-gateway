@@ -178,3 +178,12 @@ N/A
 * Never delete a processing order, or any order with a paid date, a transaction ID or a FastSpring order ID. `delete_temp_order()` now returns whether it deleted the order (VAL-957).
 * Schedule the cleanup once instead of on every request. The `cron` option is left alone unless the event is missing, duplicated or on the wrong interval, and then every copy is replaced by one event in a single write (VAL-957).
 * Reschedule the cleanup when a settings save moves the Temp Order Deletion Time across one hour. The check compared the schedule with an interval name that was never registered, and read the settings from before the save (VAL-957).
+
+= 2.7.4 =
+* Fix the return from FastSpring for customers whose account is created at checkout. The security token they were given was tied to no login session, so the return was refused: they saw an error after paying and could pay again (VAL-960).
+* Fix the return for a payment made on another page, such as PayPal's, when the account is created at checkout. The customer comes back to a new checkout page, and by the time it reloads, WooCommerce has emptied the cart and dropped the order from the session. The order is now found by its FastSpring reference, for the logged-in customer only (VAL-960).
+* When a customer checks out for a product they've just paid for and never saw the receipt, send them to that receipt instead of taking a second payment. This happens once per order, so a deliberate second purchase still works. The 24-hour window is filterable via `wc_fs_repeat_payment_window`, and 0 turns the check off (VAL-960).
+* Never put a new payment on an order that's already paid, refunded or on hold. A new order is created instead (VAL-960).
+* After a payment, the checkout page no longer shows "error processing your order" when the return fails. It says that the payment was received, and it doesn't start another payment. If only the receipt request fails, the customer still gets to the receipt (VAL-960).
+* Record a second payment for an already paid order as an order note and email the site admin. Do the same when one customer pays for the same product in two orders within 24 hours. In test mode, only the note is added (VAL-960).
+* Complete an order in one request at a time, so that the webhook and the browser's return can't both complete it. A paid order is never set back to pending when the browser's return can't confirm the payment (VAL-960).

@@ -87,6 +87,9 @@ class WC_Gateway_FastSpring_Orders
         add_action( 'wp_ajax_nopriv_wc_fs_delete_temp_order', array( $this, 'handle_delete_temp_order' ) );
         add_action( 'wp_ajax_wc_fs_delete_temp_order', array( $this, 'handle_delete_temp_order' ) );
 
+        // Tell a customer who was sent to a paid order's receipt why they are there
+        add_action( 'woocommerce_before_thankyou', array( $this, 'show_already_paid_notice' ) );
+
         // Delete temporary order when cart is emptied
         add_action('woocommerce_cart_emptied', array($this, 'cart_emptied'));
     }
@@ -284,6 +287,167 @@ class WC_Gateway_FastSpring_Orders
     }
 
     /**
+     * Keep the login cookie of this request
+     *
+     * wp_set_auth_cookie() sends the cookie to the browser but leaves $_COOKIE alone, so a
+     * nonce made later in the same request isn't tied to the new session and fails when the
+     * browser sends it back. That refused the return from FastSpring for customers whose
+     * account was created at checkout: they had paid, saw an error, and could pay again.
+     * WooCommerce's Store API does the same (Authentication::set_logged_in_cookie()).
+     *
+     * @param string $cookie - The logged-in cookie value
+     *
+     * @return void
+     *
+     * @hook action set_logged_in_cookie
+     */
+    public function keep_logged_in_cookie( $cookie ) {
+        $_COOKIE[ LOGGED_IN_COOKIE ] = $cookie;
+    }
+
+    /**
+     * Get Repeat Payment Window
+     *
+     * How long after a payment a second one for the same product counts as a possible
+     * duplicate. 0 turns off both the checkout guard and the possible-duplicate alert.
+     *
+     * @return int - Seconds
+     */
+    public static function get_repeat_payment_window() {
+        /**
+         * Repeat Payment Window Filter
+         *
+         * @param int $window - Seconds, default 24 hours
+         *
+         * @hook filter wc_fs_repeat_payment_window
+         */
+        return max( 0, (int) apply_filters( 'wc_fs_repeat_payment_window', DAY_IN_SECONDS ) );
+    }
+
+    /**
+     * Get Product IDs
+     *
+     * @param WC_Order $order - The Order Object
+     *
+     * @return int[] - The variation ID, or else the product ID, of each line item
+     */
+    public static function get_order_product_ids( $order ) {
+        $ids = array();
+
+        foreach ( $order->get_items() as $item ) :
+            $ids[] = (int) ( $item->get_variation_id() ? $item->get_variation_id() : $item->get_product_id() );
+        endforeach;
+
+        return array_values( array_unique( array_filter( $ids ) ) );
+    }
+
+    /**
+     * Get Recent Paid Orders
+     *
+     * @param int   $customer_id - The Customer ID
+     * @param array $args        - Additional wc_get_orders() arguments
+     *
+     * @return WC_Order[] - The customer's FastSpring orders paid within the repeat payment window, newest first
+     */
+    public static function get_recent_paid_orders( $customer_id, $args = array() ) {
+        $window = self::get_repeat_payment_window();
+
+        if ( ! $customer_id || ! $window )
+            return array();
+
+        return wc_get_orders( array_merge( array(
+            'type'           => 'shop_order',
+            'customer_id'    => (int) $customer_id,
+            'payment_method' => 'fastspring',
+            'status'         => array( 'wc-completed', 'wc-processing' ),
+            'date_paid'      => '>' . ( time() - $window ),
+            'orderby'        => 'ID',
+            'order'          => 'DESC',
+            'limit'          => 5,
+        ), $args ) );
+    }
+
+    /**
+     * Find Unseen Paid Order
+     *
+     * Finds a paid order for a product in the cart whose receipt the customer never got
+     * to see. An order keeps its temporary flag when only the webhook completed it, so the
+     * flag tells a customer who saw an error after paying from one who saw the receipt
+     * and wants another copy.
+     *
+     * @return WC_Order|null - The paid order, or null if there's nothing to stop
+     */
+    private function find_unseen_paid_order() {
+        $window = self::get_repeat_payment_window();
+
+        if ( ! $window )
+            return null;
+
+        $cart_ids = array();
+
+        foreach ( WC()->cart->get_cart() as $cart_item ) :
+            $cart_ids[] = (int) ( ! empty( $cart_item['variation_id'] ) ? $cart_item['variation_id'] : $cart_item['product_id'] );
+        endforeach;
+
+        // The order in the session is this customer's own, logged in or not.
+        $session_order = wc_get_order( absint( WC()->session->get( 'order_awaiting_payment' ) ) );
+        $orders        = $session_order instanceof WC_Order ? array( $session_order ) : array();
+
+        // WooCommerce empties the cart and drops the order from the session on the next page view, so look at the account too.
+        $orders = array_merge( $orders, self::get_recent_paid_orders( get_current_user_id(), array(
+            'meta_key'   => '_is_temp_order',
+            'meta_value' => 'yes',
+        ) ) );
+
+        foreach ( $orders as $order ) :
+            if (
+                $order->has_status( array( 'completed', 'processing' ) ) &&
+                $order->get_date_paid() &&
+                $order->get_date_paid()->getTimestamp() > time() - $window &&
+                self::is_temp_order( $order ) &&
+                ! $order->get_meta( '_fs_receipt_offered' ) &&
+                array_intersect( $cart_ids, self::get_order_product_ids( $order ) )
+            )
+                return $order;
+        endforeach;
+
+        return null;
+    }
+
+    /**
+     * Show Already Paid Notice
+     *
+     * @return void
+     *
+     * @hook action woocommerce_before_thankyou
+     */
+    public function show_already_paid_notice() {
+        if ( ! isset( $_GET['fs_already_paid'] ) ) // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only shows a fixed message.
+            return;
+
+        wc_print_notice(
+            __( 'Your earlier payment for this order went through, so we haven\'t charged you again. If you\'d like another copy, or had something else in your cart, please add it again and check out as usual.', 'woocommerce-gateway-fastspring' ),
+            'notice'
+        );
+    }
+
+    /**
+     * Can Reuse Order
+     *
+     * Whether a new payment may go to the order in the session. One that is paid,
+     * refunded or on hold must not take another payment.
+     *
+     * @param WC_Order|bool $order - The Order Object
+     *
+     * @return bool - True if the order is still waiting for its first payment
+     */
+    private function can_reuse_order( $order ) {
+        return $order instanceof WC_Order &&
+            $order->has_status( array( 'pending', 'failed', 'cancelled', 'checkout-draft' ) ) &&
+            ! self::has_payment_record( $order );
+    }
+
+    /**
      * Update Existing Order
      * 
      * @param int $order_id - The Order ID
@@ -459,6 +623,12 @@ class WC_Gateway_FastSpring_Orders
         if ( isset( $customer_result['error'] ) )
             return array( $customer_result['error'] );
 
+        // A new payment needs a new order once the session's order has been paid, or no longer exists
+        if ( $existing_temp_order_id && ! $this->can_reuse_order( wc_get_order( $existing_temp_order_id ) ) ) :
+            $existing_temp_order_id = null;
+            WC()->session->set( 'order_awaiting_payment', null );
+        endif;
+
          // If a temporary order already exists, update it
         if ( $existing_temp_order_id ) :
             $this->update_existing_order( $existing_temp_order_id, $form_data );
@@ -514,6 +684,8 @@ class WC_Gateway_FastSpring_Orders
         $temp_order_data  = array(
             'temp_order_id'    => $temp_order_id,
             'temp_order_nonce' => $temp_order_nonce,
+            // The page's own receipt nonce stops working when this request created the account
+            'receipt_nonce'    => wp_create_nonce( 'wc-fastspring-receipt' ),
         );
 
         return $temp_order_data;
@@ -620,6 +792,29 @@ class WC_Gateway_FastSpring_Orders
 
             return;
         endif;
+
+        // Send a customer who has already paid, but never saw the receipt, to that receipt. This happens
+        // once per order, so someone who does want another copy can buy it on the next try.
+        $paid_order = $this->find_unseen_paid_order();
+
+        if ( $paid_order ) :
+            $paid_order->update_meta_data( '_fs_receipt_offered', time() );
+            $paid_order->save_meta_data();
+            $paid_order->add_order_note( __( 'The customer tried to pay for this again. They were sent to this order\'s receipt instead and were not charged.', 'woocommerce-gateway-fastspring' ) );
+
+            WC()->session->set( 'order_awaiting_payment', null );
+
+            WC_FastSpring::log( sprintf( 'Repeat payment stopped: order %d is already paid, sent the customer to its receipt', $paid_order->get_id() ) );
+
+            wp_send_json_success( array(
+                'result'       => 'already_paid',
+                'redirect_url' => add_query_arg( array( 'fs_already_paid' => '1', 'fs_force_reload' => '1' ), WC_Gateway_FastSpring_Handler::get_return_url( $paid_order ) ),
+            ) );
+            return;
+        endif;
+
+        // Keep nonces valid if this request creates the customer's account and logs them in
+        add_action( 'set_logged_in_cookie', array( $this, 'keep_logged_in_cookie' ) );
 
         // Create the placeholder order
         $temp_order_data = $this->create_or_update_temp_order( $form_data );
@@ -1096,6 +1291,13 @@ class WC_Gateway_FastSpring_Orders
         // Retrieve the order ID from the session
         $order_id = WC()->session->get( 'order_awaiting_payment' );
 
+        // A customer who paid on another page, such as PayPal's, comes back to a newly loaded checkout. If the
+        // webhook was faster, WooCommerce has already emptied the cart and dropped the order from the session.
+        $dropped = ! $order_id;
+
+        if ( $dropped && isset( $_POST['fastspring_order_id'] ) )
+            $order_id = $this->find_order_by_reference( sanitize_text_field( wp_unslash( $_POST['fastspring_order_id'] ) ) );
+
         WC()->session->set('current_order', $order_id);
 
         if ( ! $order_id ) :
@@ -1111,6 +1313,19 @@ class WC_Gateway_FastSpring_Orders
 
         if ( ! $order ) :
             wp_send_json_error( 'Order not found' );
+            return;
+        endif;
+
+        // Create Response. The receipt's address is for a page whose next request fails.
+        $response = array(
+            'result'       => 'success',
+            'order_id'     => $order_id,
+            'redirect_url' => WC_Gateway_FastSpring_Handler::get_return_url( $order ),
+        );
+
+        // FastSpring can report the same payment twice. The order is converted only once.
+        if ( $dropped && ! self::is_temp_order( $order ) ) :
+            wp_send_json_success( $response );
             return;
         endif;
 
@@ -1173,13 +1388,30 @@ class WC_Gateway_FastSpring_Orders
         // Save the order
         $order->save();
 
-        // Create Response.
-        $response = array(
-            'result'   => 'success',
-            'order_id' => $order_id,
-        );
-
         wp_send_json_success( $response );
+    }
+
+    /**
+     * Find Order By Reference
+     *
+     * @param string $reference - The FastSpring order reference, which is the transaction ID of a paid order
+     *
+     * @return int|null - The ID of the logged-in customer's order with this payment, or null
+     */
+    private function find_order_by_reference( $reference ) {
+        if ( ! is_user_logged_in() || '' === $reference )
+            return null;
+
+        $order_ids = wc_get_orders( array(
+            'type'           => 'shop_order',
+            'customer_id'    => get_current_user_id(),
+            'payment_method' => 'fastspring',
+            'transaction_id' => $reference,
+            'limit'          => 1,
+            'return'         => 'ids',
+        ) );
+
+        return $order_ids ? (int) $order_ids[0] : null;
     }
 
 
