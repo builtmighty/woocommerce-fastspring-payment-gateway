@@ -247,6 +247,12 @@ class WC_Gateway_FastSpring extends WC_Payment_Gateway
               'create_actual_order' => wp_create_nonce( 'wc-fastspring-create-actual-order' ),
             ),
             'popup_timeout' => $popup_timeout,
+            'i18n_paid' => sprintf(
+                /* translators: 1: opening link tag, 2: closing link tag. {reference} is replaced with the FastSpring order reference. */
+                __( 'FastSpring has received your payment (order {reference}). <strong>Please don\'t pay again.</strong> We\'re finishing your order now, and you\'ll get an email when it\'s ready. You can also find it in %1$sMy Account%2$s.', 'woocommerce-gateway-fastspring' ),
+                '<a href="' . esc_url( wc_get_page_permalink( 'myaccount' ) ) . '">',
+                '</a>'
+            ),
           );
 
         $custom_css = '.woocommerce-checkout #payment ul.payment_methods li img.fastspring-icon { max-width: 40px; padding-left: 3px; margin: 0; }';

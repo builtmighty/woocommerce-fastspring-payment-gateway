@@ -38,9 +38,33 @@ function fastspringBeforeRequestHandler () { // eslint-disable-line no-unused-va
   setLoadingDone()
 }
 
+// FastSpring order reference of a payment made on this page. Once set, the page doesn't start another payment.
+let fastspringPaidReference = '';
+
+// The customer has paid, but the receipt can't be shown: say so instead of showing an error
+function showPaidNotice () {
+  const reference = jQuery('<i>').text(fastspringPaidReference).html();
+  // There's no form once WooCommerce has emptied the cart
+  const place = [checkoutForm, jQuery('main'), jQuery('body')].find(el => el.length);
+  setLoadingDone()
+  jQuery('.woocommerce-NoticeGroup-checkout, .woocommerce-error, .woocommerce-message').remove()
+  // The z-index keeps it readable if the theme covers the page while the receipt is requested
+  place.prepend('<div class="woocommerce-NoticeGroup woocommerce-NoticeGroup-checkout" style="position:relative;z-index:2"><div class="woocommerce-info" role="status">' + woocommerce_fastspring_params.i18n_paid.replace('{reference}', () => reference) + '</div></div>')
+  jQuery('html, body').animate({
+    scrollTop: (place.offset().top - 100)
+  }, 1000)
+}
+
 // FS Popup close handler - redirect to receipt page if valid
 function fastspringPopupCloseHandler(data) { // eslint-disable-line no-unused-vars
   clearTimeout(fastspringPopupTimeout); // Clear the timeout
+
+  // data.reference is the FS order reference - only returned on payment instead of just closing modal
+  if (!data || !data.reference) return;
+
+  fastspringPaidReference = data.reference;
+  setLoadingOn()
+
   jQuery.ajax({
     type: 'POST',
     url: woocommerce_params.ajax_url,
@@ -52,56 +76,27 @@ function fastspringPopupCloseHandler(data) { // eslint-disable-line no-unused-va
     },
     dataType: 'json',
     success: function (response) {
-      try {
-        if (response.data.result === 'success') {
-          // data.reference is the FS order ID - only returned on payment instead of just closing modal
-          if (data && data.reference) {
-            requestPaymentCompletionUrl(data || {}, function (err, res) {
-              console.log('requestPaymentCompletionUrl', err, res);
-              if (!err) {
-                if (res !== undefined && res.redirect_url) {
-                  // window.location = res.redirect_url;
-                  const url = new URL(res.redirect_url, window.location.origin);
-                  url.searchParams.set('fs_force_reload', '1');
-                  window.location.replace(url.toString());
-                } else {
-                  throw new Error('Redirect URL not found');
-                }
-              } else {
-                throw new Error(err)
-              }
-            });
-          } else {
-            throw new Error('No reference found in data on wc_fs_create_actual_order action');
-          }
-        } else if (response.data.result === 'failure') {
-          throw new Error('Result failure')
-        } else {
-          throw new Error('Invalid response')
-        }
-      } catch (err) {
-        // Reload page
-        if (response.data.reload === true) {
-          window.location.reload()
+      if (!response || !response.data || response.data.result !== 'success') {
+        console.error('Checkout Error:', response);
+        showPaidNotice()
+        return
+      }
+      requestPaymentCompletionUrl(data, function (err, res) {
+        // The order is converted, so go to its receipt even if this request failed
+        const receiptUrl = (!err && res && res.redirect_url) || response.data.redirect_url;
+        if (!receiptUrl) {
+          console.error('Checkout Error:', err, res);
+          showPaidNotice()
           return
         }
-        // Trigger update in case we need a fresh nonce
-        if (response.data.refresh === true) {
-          jQuery(document.body).trigger('update_checkout')
-        }
-        // Add new errors
-        if (response.data.messages) {
-          submitError(response.data.messages)
-        } else {
-          submitError('<div class="woocommerce-error">' + wc_checkout_params.i18n_checkout_error + '</div>')
-        }
-
-        // Log error to console
-        console.error( 'Checkout Error:', response );
-      }
+        const url = new URL(receiptUrl, window.location.origin);
+        url.searchParams.set('fs_force_reload', '1');
+        window.location.replace(url.toString());
+      });
     },
     error: function (jqXHR, textStatus, errorThrown) {
-      submitError('<div class="woocommerce-error">' + errorThrown + '</div>')
+      console.error('Checkout Error:', textStatus, errorThrown);
+      showPaidNotice()
     }
   })
 }
@@ -118,7 +113,7 @@ function requestPaymentCompletionUrl (data, cb) { // eslint-disable-line no-unus
       cb(null, response)
     },
     error: function (xhr, err, e) {
-      cb(xhr.responseText)
+      cb(xhr.responseText || err || 'error')
     }
   })
 }
@@ -173,7 +168,12 @@ function setTempOrder() {
           if (response.data.temp_order_data.temp_order_nonce) {
             woocommerce_fastspring_params.nonce.create_actual_order = response.data.temp_order_data.temp_order_nonce;
           }
+          if (response.data.temp_order_data.receipt_nonce) {
+            woocommerce_fastspring_params.nonce.receipt = response.data.temp_order_data.receipt_nonce;
+          }
           launchFastSpring(response.data.session);
+        } else if (response.data.result === 'already_paid') {
+          window.location.replace(response.data.redirect_url);
         } else if (response.data.result === 'failure') {
           throw new Error('Result failure');
         } else if (response.data.result === 'error') {
@@ -207,6 +207,10 @@ function setTempOrder() {
 // Checkout form handler - create order and launch FS
 function doSubmit () {
   if (isCheckoutProcessing) return; // Prevent double submission
+  if (fastspringPaidReference) { // Already paid on this page
+    showPaidNotice()
+    return
+  }
   isCheckoutProcessing = true;
   setLoadingOn()
   setTempOrder();
